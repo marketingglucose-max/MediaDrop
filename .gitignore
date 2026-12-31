@@ -1,0 +1,11 @@
+# Setup.command жүктейтін модуль
+/bin/
+
+# Жүктелген видеолар (әдепкі бума: ~/Downloads/MediaDrop)
+/Instagram/
+/TikTok/
+/YouTube/
+
+__pycache__/
+*.pyc
+.DS_Store
