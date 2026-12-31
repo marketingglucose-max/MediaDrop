@@ -27,3 +27,12 @@ Instagram Reels, видео посттар, Stories, TikTok, YouTube және Sh
 - Тарихты тазалау сақталған видеоларды өшірмейді.
 
 Жүктеу қозғалтқышы: https://github.com/yt-dlp/yt-dlp
+
+## Онлайн нұсқа (телефоннан да ашылады)
+`MEDIADROP_PASSWORD` айнымалысы берілсе, MediaDrop құпиясөзбен қорғалған сайт болып іске қосылады. Дайын `Dockerfile` мен `render.yaml` бар.
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/marketingglucose-max/MediaDrop)
+
+- Құпиясөз кемінде 10 таңба болуы керек. Оны ешқашан репозиторийге жазбаңыз.
+- Файлдар серверде 24 сағат сақталады (`MEDIADROP_KEEP_HOURS`), бір файл 1 ГБ-тан аспайды.
+- Онлайн нұсқада браузер аккаунты қолданылмайды, сондықтан Stories мен жабық видеолар жүктелмейді. YouTube мен Instagram сервер мекенжайларын бұғаттауы мүмкін.

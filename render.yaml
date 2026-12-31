@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: mediadrop
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: MEDIADROP_PASSWORD
+        sync: false

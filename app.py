@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """MediaDrop — local, permission-based media downloader."""
-import os, sys, json, secrets, re, time, signal, shutil, pathlib, threading, queue, subprocess, webbrowser
+import os, sys, json, secrets, hmac, hashlib, re, time, signal, shutil, pathlib, threading, queue, subprocess, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs, quote
 
 BASE = pathlib.Path(__file__).resolve().parent
 DATA = pathlib.Path(os.environ.get("MEDIADROP_DATA", str(pathlib.Path.home()/".local/share/MediaDrop")))
 DEST = pathlib.Path(os.environ.get("MEDIADROP_DEST", str(pathlib.Path.home()/"Downloads/MediaDrop")))
 HISTORY = DATA/"history.json"
 TOKEN = secrets.token_urlsafe(32)
+# Online mode: enabled only when a password is set. Without it the app stays local.
+PASSWORD = os.environ.get("MEDIADROP_PASSWORD", "")
+ONLINE = bool(PASSWORD)
+KEEP_HOURS = float(os.environ.get("MEDIADROP_KEEP_HOURS", "24"))
+SESSION_DAYS = 30
+SESSION_KEY = hashlib.pbkdf2_hmac("sha256", PASSWORD.encode(), b"mediadrop-session", 200000)
+LOGIN_FAILS = []
 LOCK = threading.RLock()
 JOBS, PROCS = {}, {}
 Q = queue.Queue()
@@ -38,6 +45,47 @@ def executable(name):
     for p in candidates:
         if p.is_file() and os.access(str(p),os.X_OK): return str(p)
     return shutil.which(name)
+
+def sign_session(expires):
+    return f"{expires}.{hmac.new(SESSION_KEY, str(expires).encode(), hashlib.sha256).hexdigest()}"
+
+def valid_session(value):
+    try: expires=int(value.split(".",1)[0])
+    except ValueError: return False
+    return expires>time.time() and hmac.compare_digest(value.encode(), sign_session(expires).encode())
+
+def check_password(given):
+    """True/False, or None when there were too many recent failures."""
+    now=time.time()
+    with LOCK:
+        LOGIN_FAILS[:]=[t for t in LOGIN_FAILS if now-t<600]
+        if len(LOGIN_FAILS)>=10: return None
+        if hmac.compare_digest(str(given).encode(), PASSWORD.encode()): return True
+        LOGIN_FAILS.append(now)
+        return False
+
+def saved_file(j):
+    """The job's file, only if it really is inside the download folder."""
+    if not j or not j.get("file"): return None
+    p=pathlib.Path(j["file"]).resolve()
+    return p if p.is_relative_to(DEST.resolve()) and p.is_file() else None
+
+def drop_job(jid):
+    """Forget a job. Online, its file on the server goes too; local files are kept."""
+    j=JOBS.pop(jid,None)
+    if ONLINE:
+        p=saved_file(j)
+        if p and not any(x.get("file")==j["file"] for x in JOBS.values()): p.unlink()
+
+def cleaner():
+    while True:
+        with LOCK:
+            old=[k for k,j in JOBS.items() if j["status"] not in ("queued","running") and time.time()-j["created"]>KEEP_HOURS*3600]
+            for k in old:
+                try: drop_job(k)
+                except OSError: pass
+            if old: save()
+        time.sleep(600)
 
 def tools_status():
     node = executable("node")
@@ -88,6 +136,7 @@ def make_command(j):
     deno=executable("deno"); node=executable("node")
     if deno: args+=["--js-runtimes","deno:"+deno]
     elif node: args+=["--js-runtimes","node:"+node]
+    if ONLINE: args+=["--max-filesize","1G"]
     if j["browser"]!="none": args+=["--cookies-from-browser", j["browser"]]
     return args+["--",j["url"]]
 
@@ -125,7 +174,8 @@ def job_worker():
             with LOCK:
                 PROCS.pop(jid,None)
                 if JOBS[jid]["status"]=="cancelled": continue
-                if code==0: update(jid,status="done",progress=100,message="Сақталды",speed="",eta="")
+                if code==0 and ONLINE and not saved_file(JOBS[jid]): update(jid,status="error",message="Файл сақталмады (1 ГБ-тан үлкен болуы мүмкін).",detail="\n".join(tail)[-2000:],speed="",eta="")
+                elif code==0: update(jid,status="done",progress=100,message="Сақталды",speed="",eta="")
                 else: update(jid,status="error",message="Жүктеу сәтсіз аяқталды.",detail="\n".join(tail)[-2000:],speed="",eta="")
         except Exception as e:
             with LOCK:
@@ -137,7 +187,7 @@ def enqueue(payload):
     if payload.get("authorized") is not True: raise ValueError("Жүктеуге құқығыңыз бар екенін растаңыз.")
     urls=payload.get("urls")
     quality=payload.get("quality","1080")
-    browser=payload.get("browser","none")
+    browser="none" if ONLINE else payload.get("browser","none")
     if quality not in QUALITY or browser not in BROWSERS or not isinstance(urls,list) or not 1<=len(urls)<=15:
         raise ValueError("1–15 сілтеме мен сапаны таңдаңыз.")
     validated=[(u.strip(), platform_for(u)) for u in urls]
@@ -152,24 +202,60 @@ def enqueue(payload):
         # Keep active jobs and up to 100 total history items.
         for k in list(JOBS):
             if len(JOBS)<=MAX_JOBS: break
-            if JOBS[k]["status"] not in ("queued","running"): JOBS.pop(k)
+            if JOBS[k]["status"] not in ("queued","running"): drop_job(k)
         save()
         for jid in created: Q.put(jid)
     return created
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 120
     def log_message(self,*args): pass
-    def reply(self,obj,status=200):
+    def signed_in(self):
+        if not ONLINE: return True
+        for part in self.headers.get("Cookie","").split(";"):
+            k,_,v=part.strip().partition("=")
+            if k=="mediadrop" and valid_session(v): return True
+        return False
+    def page(self,name):
+        data=(BASE/name).read_text(encoding="utf-8").replace("__LOCAL_API_TOKEN__",TOKEN).replace("__ONLINE__","1" if ONLINE else "").encode()
+        self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Cache-Control","no-store"); self.send_header("Content-Length",str(len(data))); self.send_header("X-Frame-Options","DENY"); self.end_headers(); self.wfile.write(data)
+    def send_file(self,jid):
+        with LOCK: p=saved_file(JOBS.get(jid))
+        if not p: return self.reply({"error":"Файл табылмады немесе мерзімі өтті."},404)
+        with p.open("rb") as f:
+            self.send_response(200); self.send_header("Content-Type","video/mp4" if p.suffix==".mp4" else "application/octet-stream")
+            self.send_header("Content-Length",str(os.fstat(f.fileno()).st_size)); self.send_header("Cache-Control","private, no-store"); self.send_header("X-Content-Type-Options","nosniff")
+            self.send_header("Content-Disposition","attachment; filename*=UTF-8''"+quote(p.name,safe="")); self.end_headers()
+            try: shutil.copyfileobj(f,self.wfile,256*1024)
+            except OSError: self.close_connection=True
+    def login(self):
+        n=int(self.headers.get("Content-Length","0"))
+        if n<0 or n>2000: raise ValueError("Сұраныс тым үлкен.")
+        body=json.loads(self.rfile.read(n) or b"{}")
+        ok=check_password(body.get("password","") if isinstance(body,dict) else "")
+        if ok is None: return self.reply({"error":"Қате әрекет тым көп. 10 минуттан кейін қайталаңыз."},429)
+        if not ok: return self.reply({"error":"Құпиясөз қате."},401)
+        secure="; Secure" if self.headers.get("X-Forwarded-Proto","").startswith("https") else ""
+        age=SESSION_DAYS*86400
+        self.reply({"ok":True},cookie=f"mediadrop={sign_session(int(time.time())+age)}; Path=/; Max-Age={age}; HttpOnly; SameSite=Lax{secure}")
+    def reply(self,obj,status=200,cookie=None):
         data=json.dumps(obj,ensure_ascii=False).encode()
-        self.send_response(status); self.send_header("Content-Type","application/json; charset=utf-8"); self.send_header("Cache-Control","no-store"); self.send_header("Content-Length",str(len(data))); self.end_headers(); self.wfile.write(data)
+        self.send_response(status); self.send_header("Content-Type","application/json; charset=utf-8")
+        if cookie: self.send_header("Set-Cookie",cookie)
+        self.send_header("Cache-Control","no-store"); self.send_header("Content-Length",str(len(data))); self.end_headers(); self.wfile.write(data)
     def do_GET(self):
-        if self.path=="/":
-            data=(BASE/"index.html").read_text().replace("__LOCAL_API_TOKEN__",TOKEN).encode()
-            self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Cache-Control","no-store"); self.send_header("Content-Length",str(len(data))); self.send_header("X-Frame-Options","DENY"); self.end_headers(); self.wfile.write(data)
+        if self.path=="/healthz": self.reply({"ok":True})
+        elif self.path=="/": self.page("index.html" if self.signed_in() else "login.html")
+        elif not self.signed_in(): self.reply({"error":"Қайта кіріңіз."},401)
+        elif ONLINE and urlsplit(self.path).path=="/api/file": self.send_file(parse_qs(urlsplit(self.path).query).get("id",[""])[0])
         elif self.path=="/api/state" and self.headers.get("X-MediaDrop") == TOKEN:
             with LOCK: self.reply({"jobs":list(reversed(list(JOBS.values()))),"tools":tools_status()})
         else: self.reply({"error":"Not found"},404)
     def do_POST(self):
+        if ONLINE and self.path=="/api/login":
+            try: return self.login()
+            except (ValueError,TypeError): return self.reply({"error":"Сұраныс жарамсыз."},400)
+        if not self.signed_in(): return self.reply({"error":"Қайта кіріңіз."},401)
         if self.headers.get("X-MediaDrop")!=TOKEN: return self.reply({"error":"Forbidden"},403)
         try:
             n=int(self.headers.get("Content-Length","0"))
@@ -187,6 +273,7 @@ class Handler(BaseHTTPRequestHandler):
                         try: os.killpg(p.pid,signal.SIGTERM)
                         except ProcessLookupError: pass
                 self.reply({"ok":True})
+            elif ONLINE and self.path in ("/api/folder","/api/reveal"): self.reply({"error":"Not found"},404)
             elif self.path=="/api/folder":
                 subprocess.Popen(["/usr/bin/open",str(DEST)]); self.reply({"ok":True})
             elif self.path=="/api/reveal":
@@ -198,7 +285,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path=="/api/clear":
                 with LOCK:
                     for k in list(JOBS):
-                        if JOBS[k]["status"] not in ("queued","running"): JOBS.pop(k)
+                        if JOBS[k]["status"] not in ("queued","running"): drop_job(k)
                     save()
                 self.reply({"ok":True})
             else: self.reply({"error":"Not found"},404)
@@ -206,12 +293,17 @@ class Handler(BaseHTTPRequestHandler):
         except Exception: self.reply({"error":"Ішкі қате."},500)
 
 if __name__=="__main__":
+    if ONLINE and len(PASSWORD)<10: sys.exit("MEDIADROP_PASSWORD кемінде 10 таңба болуы керек.")
     restore()
+    if ONLINE:
+        threading.Thread(target=cleaner,daemon=True).start()
+        def stop(*_): raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM,stop)
     threading.Thread(target=job_worker,daemon=True).start()
-    server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+    server=ThreadingHTTPServer(("0.0.0.0",int(os.environ.get("PORT","8080"))) if ONLINE else ("127.0.0.1",0),Handler)
     url=f"http://127.0.0.1:{server.server_port}"
     print(url,flush=True)
-    if "--no-browser" not in sys.argv: webbrowser.open(url)
+    if not ONLINE and "--no-browser" not in sys.argv: webbrowser.open(url)
     try: server.serve_forever()
     except KeyboardInterrupt:
         with LOCK:

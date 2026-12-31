@@ -17,8 +17,8 @@
 <section class="card"><h2>Жаңа жүктеу</h2><p class="muted">Reels, Stories, TikTok, Shorts және видеолар</p>
 <div class="field-heading"><label for="urls">Видео сілтемесі</label></div>
 <div class="input-shell"><textarea id="urls" placeholder="https://www.instagram.com/reel/..." spellcheck="false"></textarea><div class="input-bottom"><span id="count">0 сілтеме · әр жолға бір сілтеме</span><button class="paste" id="paste">Қою</button></div></div>
-<div class="row"><div class="control"><label for="quality">Видео сапасы</label><select id="quality"><option value="best">Ең жоғары қолжетімді</option><option value="2160">4K · 2160p</option><option value="1440">2K · 1440p</option><option value="1080" selected>Full HD · 1080p</option><option value="720">HD · 720p</option><option value="480">480p</option><option value="360">360p</option></select></div><div class="control"><label for="browser">Аккаунт арқылы кіру</label><select id="browser"><option value="none">Қажет емес</option><option value="chrome">Chrome</option><option value="safari">Safari</option><option value="firefox">Firefox</option><option value="edge">Edge</option><option value="brave">Brave</option></select></div></div>
-<label class="check"><input type="checkbox" id="authorized"> <span>Бұл видеоларды жүктеуге құқығым бар. Аккаунт таңдалса, оның кіру деректері тек осы компьютерде қолданылады.</span></label>
+<div class="row"><div class="control"><label for="quality">Видео сапасы</label><select id="quality"><option value="best">Ең жоғары қолжетімді</option><option value="2160">4K · 2160p</option><option value="1440">2K · 1440p</option><option value="1080" selected>Full HD · 1080p</option><option value="720">HD · 720p</option><option value="480">480p</option><option value="360">360p</option></select></div><div class="control" id="browser-control"><label for="browser">Аккаунт арқылы кіру</label><select id="browser"><option value="none">Қажет емес</option><option value="chrome">Chrome</option><option value="safari">Safari</option><option value="firefox">Firefox</option><option value="edge">Edge</option><option value="brave">Brave</option></select></div></div>
+<label class="check"><input type="checkbox" id="authorized"> <span>Бұл видеоларды жүктеуге құқығым бар.<span id="account-note"> Аккаунт таңдалса, оның кіру деректері тек осы компьютерде қолданылады.</span></span></label>
 <button class="primary" id="download">↓ Видеоны жүктеу</button><div id="message" class="message"></div>
 </section>
 <aside class="card"><h2>Бағдарлама күйі</h2><p class="muted">Жүктеу компоненттері</p>
@@ -29,11 +29,11 @@
 <div class="folder"><span class="icon">▣</span><div><strong>Жүктеу бумасы</strong><span id="dest">Downloads / MediaDrop</span></div></div>
 </aside></div>
 <section class="card history"><div class="history-head"><div><h2>Жүктеу тарихы</h2><p class="muted" id="summary">0 файл</p></div><div class="history-actions"><button class="quiet" id="clear">Тазалау</button></div></div><div class="tabs"><button class="tab active" data-filter="all">Барлығы</button><button class="tab" data-filter="active">Кезекте</button><button class="tab" data-filter="done">Сақталған</button><button class="tab" data-filter="error">Қателер</button></div><div id="jobs"></div></section>
-<div class="foot">MediaDrop · Жеке компьютерде жұмыс істейді</div></main>
+<div class="foot" id="foot">MediaDrop · Жеке компьютерде жұмыс істейді</div></main>
 <script>
-const token="__LOCAL_API_TOKEN__", $=id=>document.getElementById(id);
+const online=!!"__ONLINE__", token="__LOCAL_API_TOKEN__", $=id=>document.getElementById(id);
 let state={jobs:[],tools:{}},filter="all", busy=false, lastRender="";
-const api=async(path,body)=>{const r=await fetch("/api/"+path,{method:body===undefined?"GET":"POST",headers:{"X-MediaDrop":token,"Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})});const d=await r.json();if(!r.ok)throw Error(d.error||"Қате");return d;};
+const api=async(path,body)=>{const r=await fetch("/api/"+path,{method:body===undefined?"GET":"POST",headers:{"X-MediaDrop":token,"Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})});if(online&&(r.status===401||r.status===403)){location.reload();throw Error("Қайта кіріңіз.");}const d=await r.json();if(!r.ok)throw Error(d.error||"Қате");return d;};
 const show=msg=>{$("message").textContent=msg;$("message").classList.toggle("show",!!msg)};
 const links=()=>[...new Set($("urls").value.trim().split(/\s+/).filter(Boolean))];
 function status(id,on){const e=$(id);e.className="status"+(on?" ok":"");e.textContent=on?"Дайын":"Жоқ";}
@@ -42,7 +42,7 @@ function btn(label,handler){const e=textEl("button","job-btn",label);e.onclick=h
 function humanSize(n){return n? n>1024**3?(n/1024**3).toFixed(1)+" ГБ":(n/1024**2).toFixed(1)+" МБ":"";}
 function render(){
  const t=state.tools;status("s-engine",t.engine);status("s-ffmpeg",t.ffmpeg);status("s-js",t.js);
- $("engine-dot").classList.toggle("ready",!!t.engine);$("engine-label").textContent=t.engine?"Жүктеу дайын":"Модуль қажет";$("setup-help").style.display=t.engine?"none":"block";$("dest").textContent=t.dest||"Downloads / MediaDrop";
+ $("engine-dot").classList.toggle("ready",!!t.engine);$("engine-label").textContent=t.engine?"Жүктеу дайын":"Модуль қажет";$("setup-help").style.display=t.engine?"none":"block";if(!online)$("dest").textContent=t.dest||"Downloads / MediaDrop";
  $("download").disabled=busy||!t.engine;
  const counts=state.jobs.reduce((a,j)=>(a[j.status]=(a[j.status]||0)+1,a),{});
  $("summary").textContent=(counts.done||0)+" сақталған · "+((counts.running||0)+(counts.queued||0))+" белсенді";
@@ -57,7 +57,7 @@ function render(){
  if(j.status==="running"){const bar=textEl("div","progress"),fill=textEl("div");fill.style.width=Math.max(0,Math.min(100,j.progress))+"%";bar.append(fill);body.append(bar);}
  if(j.detail){const d=textEl("details");d.append(textEl("summary","","Толық қате"),textEl("div","",j.detail));body.append(d);}
  const right=textEl("div","job-right");
- if(j.status==="queued"||j.status==="running"){right.append(textEl("span","",Math.round(j.progress)+"%"),btn("Тоқтату",()=>act("cancel",{id:j.id})));}else if(j.status==="done"){right.append(textEl("span","","✓"),btn("Finder",()=>act(j.file?"reveal":"folder",j.file?{id:j.id}:{})));}else if(j.status==="error"){right.append(btn("Қайталау",()=>{$("urls").value=j.url;$("quality").value=j.quality;$("browser").value=j.browser;$("urls").dispatchEvent(new Event("input"));window.scrollTo({top:0,behavior:"smooth"});$("urls").focus();}));}
+ if(j.status==="queued"||j.status==="running"){right.append(textEl("span","",Math.round(j.progress)+"%"),btn("Тоқтату",()=>act("cancel",{id:j.id})));}else if(j.status==="done"){right.append(textEl("span","","✓"),online?btn("Жүктеп алу",()=>{location.href="/api/file?id="+encodeURIComponent(j.id)}):btn("Finder",()=>act(j.file?"reveal":"folder",j.file?{id:j.id}:{})));}else if(j.status==="error"){right.append(btn("Қайталау",()=>{$("urls").value=j.url;$("quality").value=j.quality;$("browser").value=j.browser;$("urls").dispatchEvent(new Event("input"));window.scrollTo({top:0,behavior:"smooth"});$("urls").focus();}));}
  item.append(icon,body,right);list.append(item);
  });
 }
@@ -67,8 +67,9 @@ $("urls").oninput=()=>{$("count").textContent=links().length+" сілтеме ·
 $("paste").onclick=async()=>{try{const v=await navigator.clipboard.readText();$("urls").value=v;$("urls").dispatchEvent(new Event("input"));}catch(e){$("urls").focus();show("Сілтемені ⌘+V арқылы қойыңыз.");}};
 $("download").onclick=async()=>{const urls=links();if(!urls.length)return show("Видео сілтемесін енгізіңіз.");if(!$("authorized").checked)return show("Жүктеуге құқығыңыз бар екенін растаңыз.");busy=true;render();try{await api("queue",{urls,quality:$("quality").value,browser:$("browser").value,authorized:true});$("urls").value="";$("urls").dispatchEvent(new Event("input"));filter="all";document.querySelectorAll(".tab").forEach(e=>e.classList.toggle("active",e.dataset.filter===filter));}catch(e){show(e.message);}finally{busy=false;await refresh();}};
 $("folder-btn").onclick=()=>act("folder",{});
-$("clear").onclick=()=>{if(confirm("Аяқталған жүктеу тарихын тазалау? Файлдар өшірілмейді."))act("clear",{});};
+$("clear").onclick=()=>{if(confirm(online?"Тарих пен сервердегі файлдарды өшіру керек пе? Құрылғыңызға жүктеп алғандарыңыз қалады.":"Аяқталған жүктеу тарихын тазалау? Файлдар өшірілмейді."))act("clear",{});};
 document.querySelectorAll(".tab").forEach(e=>e.onclick=()=>{filter=e.dataset.filter;document.querySelectorAll(".tab").forEach(x=>x.classList.toggle("active",x===e));render();});
+if(online){["browser-control","folder-btn","account-note"].forEach(id=>$(id).style.display="none");$("dest").textContent="Файлдар серверде уақытша сақталады. Дайын болғанда «Жүктеп алу» батырмасын басыңыз.";$("foot").textContent="MediaDrop · Онлайн";}
 refresh();setInterval(refresh,1100);
 </script>
 </body>
