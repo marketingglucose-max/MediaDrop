@@ -122,14 +122,19 @@ def make_command(j):
     if not engine: raise RuntimeError("Жүктеу модулі орнатылмаған. Setup.command файлын іске қосыңыз.")
     h=QUALITY[j["quality"]]
     ffmp=executable("ffmpeg"); ffpr=executable("ffprobe")
-    # Fall back to available combined video/audio if merging is not possible.
-    cap = "" if j["quality"] == "best" else f"[height<={h}]"
-    fmt=(f"bv*{cap}+ba/b{cap}/b" if ffmp and ffpr else f"b{cap}/b")
+    # "res" is the smaller side, so vertical 1080x1920 counts as 1080p.
+    any_fmt="bv*+ba/b" if ffmp and ffpr else "b"
+    fmt=any_fmt
+    if wants_h264(j):
+        # H.264 + AAC opens everywhere; VP9/AV1 does not open in QuickTime or on iPhone.
+        # Instagram's ready-made H.264 files come with an unknown codec, hence the last choice.
+        fmt=("bv*[vcodec^=avc1]+ba[acodec^=mp4a]/" if ffmp and ffpr else "")+\
+            "b[vcodec~='^(avc1|h264)']/b[ext=mp4][vcodec!~=?'^(vp|av0|h265|hev|hvc)']/"+any_fmt
     args=[engine,"--ignore-config","--no-playlist","--no-simulate","--newline","--progress",
           "--no-warnings","--socket-timeout","30","--retries","3","--no-overwrites",
           "--restrict-filenames","--trim-filenames","100",
           "-P",str(DEST),"-o",f'{j["id"] if ONLINE else j["platform"]}/%(title)s [%(id)s].%(ext)s',
-          "--format",fmt,
+          "--format",fmt,"--format-sort",f"res:{h}",
           "--print","before_dl:MDTITLE:%(title)j",
           "--print","after_move:MDPATH:%(filepath)j",
           "--progress-template","download:MDPROG:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s"]
@@ -140,6 +145,51 @@ def make_command(j):
     if ONLINE: args+=["--max-filesize","300M" if PUBLIC else "1G"]
     if j["browser"]!="none": args+=["--cookies-from-browser", j["browser"]]
     return args+["--",j["url"]]
+
+def wants_h264(j):
+    """Everything except YouTube above 1080p, which has no H.264 version."""
+    return j["platform"]!="YouTube" or j["quality"] not in ("best","2160","1440")
+
+def make_playable(jid):
+    """Convert the saved video to H.264/AAC if it is something else. Returns the final message."""
+    with LOCK: j=dict(JOBS[jid])
+    path=saved_file(j); ffmp=executable("ffmpeg"); ffpr=executable("ffprobe")
+    if not path or not ffmp or not ffpr: return "Сақталды"
+    try:
+        info=subprocess.run([ffpr,"-v","error","-show_entries","stream=codec_type,codec_name,pix_fmt:stream_disposition=attached_pic","-of","json",str(path)],capture_output=True,text=True,timeout=120)
+        streams=json.loads(info.stdout).get("streams",[])
+    except (ValueError,OSError,subprocess.TimeoutExpired): streams=[]
+    if not streams: return "Сақталды"
+    video=next((x for x in streams if x.get("codec_type")=="video" and not x.get("disposition",{}).get("attached_pic")),None)
+    audio=next((x for x in streams if x.get("codec_type")=="audio"),None)
+    if not video: return "Тек дыбыс сақталды: бұл сілтемеде видео жоқ"
+    v_ok=video.get("codec_name")=="h264" and video.get("pix_fmt") in ("yuv420p","yuvj420p")
+    a_ok=not audio or audio.get("codec_name") in ("aac","mp3")
+    if not wants_h264(j) or (v_ok and a_ok and path.suffix==".mp4"): return "Сақталды"
+    temp=path.with_name(path.stem+".h264.tmp.mp4"); final=path.with_suffix(".mp4")
+    args=[ffmp,"-nostdin","-v","error","-y","-i",str(path),"-map","0:v:0","-map","0:a:0?"]
+    args+=["-c:v","copy"] if v_ok else ["-c:v","libx264","-preset","veryfast","-crf","22","-pix_fmt","yuv420p","-vf","scale=trunc(iw/2)*2:trunc(ih/2)*2"]
+    args+=["-c:a","copy"] if a_ok else ["-c:a","aac","-b:a","160k"]
+    with LOCK:
+        if JOBS[jid]["status"]=="cancelled": return ""
+        update(jid,message="Барлық құрылғыда ашылатын форматқа ауыстырылуда…",speed="",eta="")
+        p=subprocess.Popen(args+["-movflags","+faststart",str(temp)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+        PROCS[jid]=p
+    try: code=p.wait(timeout=JOB_TIMEOUT)
+    except subprocess.TimeoutExpired: kill_group(p); p.wait(); code=1
+    if code or not temp.is_file():
+        temp.unlink(missing_ok=True)
+        return "Сақталды, бірақ форматы ауыспады: ашылмаса, VLC қолданыңыз"
+    temp.replace(final)
+    if final!=path: path.unlink(missing_ok=True)
+    update(jid,file=str(final),size=final.stat().st_size)
+    return "Сақталды"
+
+def error_message(lines):
+    text="\n".join(lines)
+    if "not a bot" in text:
+        return "YouTube бұл серверге видео бермейді. YouTube үшін Mac нұсқасын қолданыңыз." if ONLINE else "YouTube аккаунтпен кіруді сұрап тұр. «Аккаунт арқылы кіру» бөлімінен браузерді таңдаңыз."
+    return "Жүктеу сәтсіз аяқталды."
 
 def kill_group(p):
     if p.poll() is None:
@@ -180,12 +230,13 @@ def job_worker():
                 elif line: tail=(tail+[line])[-8:]
             code=p.wait()
             if ONLINE: timer.cancel()
+            message=make_playable(jid) if code==0 else ""
             with LOCK:
                 PROCS.pop(jid,None)
                 if JOBS[jid]["status"]=="cancelled": continue
                 if code==0 and ONLINE and not saved_file(JOBS[jid]): update(jid,status="error",message="Файл сақталмады (тым үлкен болуы мүмкін).",detail="\n".join(tail)[-2000:],speed="",eta="")
-                elif code==0: update(jid,status="done",progress=100,message="Сақталды",speed="",eta="")
-                else: update(jid,status="error",message="Жүктеу сәтсіз аяқталды.",detail="\n".join(tail)[-2000:],speed="",eta="")
+                elif code==0: update(jid,status="done",progress=100,message=message,speed="",eta="")
+                else: update(jid,status="error",message=error_message(tail),detail="\n".join(tail)[-2000:],speed="",eta="")
         except Exception as e:
             with LOCK:
                 if jid in JOBS and JOBS[jid]["status"]!="cancelled": update(jid,status="error",message=str(e),speed="",eta="")
